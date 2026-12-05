@@ -1,0 +1,82 @@
+name: deploy
+on:
+  push:
+    branches: [main]
+
+env:
+  AWS_REGION: ap-south-1
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Fetch model
+        run: |
+          mkdir -p worker/model
+          aws s3 cp s3://${{ secrets.BUCKET }}/models/model_int8.onnx worker/model/
+          aws s3 cp s3://${{ secrets.BUCKET }}/models/tokenizer.json worker/model/
+
+      - name: Test
+        run: |
+          pip install pytest boto3 onnxruntime tokenizers numpy
+          pytest tests -q
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push
+        env:
+          REG: ${{ steps.ecr.outputs.registry }}
+        run: |
+          for svc in worker api; do
+            name=$([ $svc = worker ] && echo ml-worker || echo ml-api)
+            docker build --platform linux/amd64 --provenance=false -t $REG/$name:${{ github.sha }} $svc
+            docker push $REG/$name:${{ github.sha }}
+          done
+
+      - name: Deploy worker (Lambda)
+        env:
+          REG: ${{ steps.ecr.outputs.registry }}
+        run: |
+          aws lambda update-function-code --function-name ml-worker \
+            --image-uri $REG/ml-worker:${{ github.sha }} > /dev/null
+          aws lambda wait function-updated --function-name ml-worker
+
+      - name: Deploy API (EC2 via SSM)
+        env:
+          REG: ${{ steps.ecr.outputs.registry }}
+          IID: ${{ secrets.EC2_INSTANCE_ID }}
+        run: |
+          IMG=$REG/ml-api:${{ github.sha }}
+          CMDS=$(cat <<EOF
+          aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $REG
+          docker pull $IMG
+          docker rm -f api || true
+          docker run -d --name api --restart unless-stopped -p 80:80 -e BUCKET=${{ secrets.BUCKET }} -e AWS_REGION=$AWS_REGION $IMG
+          EOF
+          )
+          ID=$(aws ssm send-command --instance-ids $IID --document-name AWS-RunShellScript \
+            --parameters "$(jq -n --arg c "$CMDS" '{commands: ($c | split("\n") | map(ltrimstr(" ")))}')" \
+            --query Command.CommandId --output text)
+          aws ssm wait command-executed --command-id $ID --instance-id $IID
+
+      - name: Smoke test
+        run: |
+          IP=$(aws ec2 describe-instances --instance-ids ${{ secrets.EC2_INSTANCE_ID }} \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+          for i in 1 2 3 4 5 6; do
+            curl -fsS http://$IP/health && exit 0
+            sleep 5
+          done
+          exit 1
+    

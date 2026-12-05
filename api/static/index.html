@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ML Pipeline</title>
+
+<body style="font-family:sans-serif;max-width:480px;margin:40px auto">
+    <h2>Sentiment pipeline</h2>
+    <input type="file" id="f" accept=".txt"> <button onclick="go()">Analyze</button>
+    <pre id="out"></pre>
+    <script>
+        const out = document.getElementById("out");
+        async function go() {
+            const file = document.getElementById("f").files[0];
+            if (!file) return out.textContent = "pick a .txt file";
+            out.textContent = "getting upload link...";
+            const { job_id, upload_url } = await (await fetch("/upload-url", { method: "POST" })).json();
+            const put = await fetch(upload_url, { method: "PUT", body: file });
+            if (!put.ok) return out.textContent = "upload failed: " + put.status;
+            out.textContent = "uploaded, waiting for result...";
+            for (let i = 0; i < 60; i++) {
+                const r = await (await fetch("/result/" + job_id)).json();
+                if (r.status === "DONE") return out.textContent = `${r.label} (${r.score})`;
+                await new Promise(r => setTimeout(r, 1500));
+            }
+            out.textContent = "timed out (check the DLQ)";
+        }
+    </script>
